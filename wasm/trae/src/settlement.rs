@@ -11,6 +11,37 @@ struct Bill {
     cache_write: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Outcome {
+    Applied,
+    Empty,
+    Mismatch,
+    HttpError,
+    TransportError,
+}
+
+struct Diagnostic {
+    attempts: u8,
+    outcome: Outcome,
+    status: Option<u16>,
+}
+
+fn diagnostic(usage: &Value, detail: &Diagnostic) -> Value {
+    let mut enriched = usage.clone();
+    enriched["magpie_settlement"] = json!({
+        "outcome": match detail.outcome {
+            Outcome::Applied => "applied",
+            Outcome::Empty => "empty",
+            Outcome::Mismatch => "mismatch",
+            Outcome::HttpError => "http_error",
+            Outcome::TransportError => "transport_error",
+        },
+        "attempts": detail.attempts,
+        "http_status": detail.status,
+    });
+    enriched
+}
+
 fn settled(payload: &Value) -> Option<Bill> {
     let data = payload
         .get("data")
@@ -104,13 +135,30 @@ fn apply(usage: &Value, bill: Bill) -> Option<Value> {
     Some(enriched)
 }
 
-fn settle_with(turn_id: &str, mut lookup: impl FnMut(&str, u64) -> Option<Value>) -> Option<Bill> {
+fn settle_with(
+    turn_id: &str,
+    mut lookup: impl FnMut(&str, u64) -> Result<(u16, Value), Outcome>,
+) -> (Option<Bill>, Diagnostic) {
+    let mut detail = Diagnostic {
+        attempts: 0,
+        outcome: Outcome::Empty,
+        status: None,
+    };
     for delay in [0, 250, 750, 1000] {
         if delay > 0 && sdk::sleep(delay).is_err() {
-            return None;
+            detail.outcome = Outcome::TransportError;
+            return (None, detail);
         }
-        let Some(payload) = lookup(turn_id, if delay >= 750 { 250 } else { 2_000 }) else {
-            continue;
+        detail.attempts += 1;
+        let payload = match lookup(turn_id, if delay >= 750 { 250 } else { 2_000 }) {
+            Ok((status, payload)) => {
+                detail.status = Some(status);
+                payload
+            }
+            Err(outcome) => {
+                detail.outcome = outcome;
+                return (None, detail);
+            }
         };
         let data = payload
             .get("data")
@@ -121,13 +169,15 @@ fn settle_with(turn_id: &str, mut lookup: impl FnMut(&str, u64) -> Option<Value>
             .and_then(util::integer)
             .is_some_and(|code| code != 0)
         {
-            return None;
+            detail.outcome = Outcome::HttpError;
+            return (None, detail);
         }
         if let Some(bill) = settled(&payload) {
-            return Some(bill);
+            detail.outcome = Outcome::Mismatch;
+            return (Some(bill), detail);
         }
     }
-    None
+    (None, detail)
 }
 
 pub fn recover(secret: &Value, turn_id: &str, original: &Value) -> Value {
@@ -151,21 +201,25 @@ pub fn recover(secret: &Value, turn_id: &str, original: &Value) -> Value {
     let Ok(token) = token else {
         return original.clone();
     };
-    let bill = settle_with(turn_id, |turn_id, timeout| {
+    let (bill, mut detail) = settle_with(turn_id, |turn_id, timeout| {
         let reply = client::post_timeout(
             &format!("{}{}", endpoints::BILLING, endpoints::SESSION_USAGE),
             headers::settlement(&token),
             &json!({"session_id": turn_id}),
             timeout,
         )
-        .ok()?;
+        .map_err(|_| Outcome::TransportError)?;
         if !(200..300).contains(&reply.status) {
-            return None;
+            return Err(Outcome::HttpError);
         }
-        reply.accepted().ok()
+        Ok((reply.status, reply.body))
     });
-    bill.and_then(|bill| apply(original, bill))
-        .unwrap_or_else(|| original.clone())
+    bill.and_then(|bill| {
+        let applied = apply(original, bill)?;
+        detail.outcome = Outcome::Applied;
+        Some(diagnostic(&applied, &detail))
+    })
+    .unwrap_or_else(|| diagnostic(original, &detail))
 }
 
 #[cfg(test)]
@@ -189,6 +243,39 @@ mod tests {
                 "cache_read_token": cache_read, "cache_write_token": cache_write},
             "credits_float": 0.02
         }}})
+    }
+
+    #[test]
+    fn reports_empty_settlement_instead_of_silent_zero_cache() {
+        let mut probes = 0;
+        let bill = settle_with("turn-1", |_, _| {
+            probes += 1;
+            Ok((200, bill(0, 0, 0, 0)))
+        });
+        assert_eq!(bill.0, None);
+        assert_eq!(probes, if cfg!(target_arch = "wasm32") { 4 } else { 1 });
+        assert_eq!(
+            diagnostic(&usage(), &Diagnostic {
+                attempts: 4,
+                outcome: Outcome::Empty,
+                status: None,
+            })["magpie_settlement"],
+            json!({"outcome": "empty", "attempts": 4, "http_status": null})
+        );
+    }
+
+    #[test]
+    fn reports_output_mismatch_without_using_cache_from_another_turn() {
+        let bill = settled(&bill(10043, 51, 9984, 0)).expect("settled fixture");
+        assert_eq!(
+            diagnostic(&usage(), &Diagnostic {
+                attempts: 1,
+                outcome: Outcome::Mismatch,
+                status: Some(200),
+            })["magpie_settlement"],
+            json!({"outcome": "mismatch", "attempts": 1, "http_status": 200})
+        );
+        assert_eq!(apply(&usage(), bill), None);
     }
 
     #[test]

@@ -135,6 +135,28 @@ const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
 const TOOL_KEEPALIVE_INTERVAL_MS: i64 = 5_000;
 
+/// 只有收尾帧（带 finish_reason）和纯 usage 帧携带 usage；中间帧（含工具调用帧）不带。
+/// 工具帧若带走 usage，Done 里随后的结算回查就没有对象可补，缓存读数会静默丢失。
+fn frame_carries_usage(finish: bool, only_usage: bool) -> bool {
+    finish || only_usage
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::frame_carries_usage;
+
+    #[test]
+    fn tool_call_frame_does_not_carry_usage() {
+        assert!(!frame_carries_usage(false, false), "工具帧/内容帧不得带走 usage");
+    }
+
+    #[test]
+    fn final_frame_and_usage_only_frame_carry_usage() {
+        assert!(frame_carries_usage(true, false));
+        assert!(frame_carries_usage(false, true));
+    }
+}
+
 fn has_at_least_chars(text: &str, min: usize) -> bool {
     text.len() >= min && text.chars().nth(min - 1).is_some()
 }
@@ -427,8 +449,12 @@ impl Output {
         };
         let mut frame = json!({ "id": self.id, "object": "chat.completion.chunk", "created": self.created,
             "model": self.model, "choices": choices });
-        if let Some(usage) = self.usage.take() {
-            frame["usage"] = usage;
+        // 工具帧不携带 usage：带走了会让 Done 里的结算回查没有对象可补。
+        let carries_usage = frame_carries_usage(finish.is_some(), only_usage);
+        if carries_usage {
+            if let Some(usage) = self.usage.take() {
+                frame["usage"] = usage;
+            }
         }
         self.head()?;
         self.last_keepalive = None;
@@ -702,21 +728,23 @@ impl Output {
                 ) {
                     self.fail(Error::http(502, "Trae 未给出可识别的结束原因"))?;
                 }
-                if self.failure.is_none() {
-                    if let Err(error) = self.flush_tools() {
-                        self.fail(error)?;
-                    }
-                }
                 if self.failure.is_none() && !self.started {
                     self.fail(Error::http(502, "Trae 结束前没有返回有效回答"))?;
                 }
                 if self.failure.is_none() {
+                    // 先结算再发工具帧：工具帧不带 usage，但必须排在结算之后，
+                    // 否则客户端看到的工具调用与最终 usage 不是同一轮账单。
                     if let Some(context) = self.settlement.take() {
                         self.settle_usage(
                             context["turn_id"].as_str().unwrap_or(""),
                             &context["secret"],
                         );
                     }
+                    if let Err(error) = self.flush_tools() {
+                        self.fail(error)?;
+                    }
+                }
+                if self.failure.is_none() {
                     let reason = if reason == "stop" && self.tools_seen {
                         "tool_calls"
                     } else {
