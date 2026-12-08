@@ -20,6 +20,10 @@ pub struct Output {
     tools_seen: bool,
     tool_calls: Vec<ToolCall>,
     ended: bool,
+    tool_argument_chunks: u32,
+    tool_id_seen: bool,
+    tool_index_seen: bool,
+    diagnostic: Option<Value>,
 }
 
 #[derive(Default)]
@@ -154,6 +158,145 @@ mod frame_tests {
     fn final_frame_and_usage_only_frame_carry_usage() {
         assert!(frame_carries_usage(true, false));
         assert!(frame_carries_usage(false, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_arguments_must_be_a_json_object() {
+        assert!(complete_arguments(r#"{"command":"ls"}"#));
+        for value in [r#""tail""#, "123", "true", "null", "[]"] {
+            assert!(!complete_arguments(value), "non-object tool arguments must be rejected: {value}");
+        }
+    }
+
+    #[test]
+    fn ordinary_deltas_and_resends_keep_their_existing_semantics() {
+        let mut delta = ToolCall::default();
+        delta.merge_arguments("{\"path\":").unwrap();
+        delta.merge_arguments("\"a\"}").unwrap();
+        assert_eq!(delta.arguments, "{\"path\":\"a\"}");
+        let mut resend = ToolCall::default();
+        resend.merge_arguments("{\"path\":").unwrap();
+        resend.merge_arguments("{\"path\":\"b\"}").unwrap();
+        assert_eq!(resend.arguments, "{\"path\":\"b\"}");
+    }
+
+    #[test]
+    fn incomplete_suffix_after_complete_object_is_rejected_by_the_guard() {
+        let mut call = ToolCall::default();
+        call.merge_arguments("{\"path\":\"a\"}").unwrap();
+        call.merge_arguments(",\"recursive\":true}").unwrap();
+        assert!(!complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn complete_object_then_delta_is_not_silently_dropped() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        call.merge_arguments(r#","recursive":true}"#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls"},"recursive":true}"#);
+        assert!(!complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn standalone_json_string_delta_does_not_replace_accumulated_arguments() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls","description":"#).unwrap();
+        call.merge_arguments(r#""explain""#).unwrap();
+        call.merge_arguments("}").unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls","description":"explain"}"#);
+        assert!(complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn complete_argument_packet_may_replace_partial_object() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"#).unwrap();
+        call.merge_arguments(r#"{"command":"ls","description":"verify"}"#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls","description":"verify"}"#);
+    }
+
+    #[test]
+    fn bare_scalar_after_complete_object_is_not_a_replacement_packet() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        call.merge_arguments(r#""tail""#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls"}"tail""#);
+    }
+
+    #[test]
+    fn issue_shaped_standalone_string_delta_is_appended() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls","description":"#).unwrap();
+        call.merge_arguments(r#""核实三个仓库的归属与默认分支""#).unwrap();
+        call.merge_arguments("}").unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls","description":"核实三个仓库的归属与默认分支"}"#);
+        assert!(complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn scalar_delta_is_not_an_argument_packet() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"#).unwrap();
+        call.merge_arguments(r#""ls""#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls""#);
+    }
+
+    #[test]
+    fn resent_arguments_rejects_bare_scalars() {
+        assert!(!resent_arguments(r#"{"command":""#, r#""tail""#));
+        assert!(resent_arguments(r#"{"command":""#, r#"{"command":"ls"}"#));
+    }
+
+    #[test]
+    fn multiple_tool_calls_keep_their_own_arguments() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{"id":"a","index":0,"function":{"name":"one","arguments":"{"}}])).unwrap();
+        out.observe_tools(json!([{"id":"b","index":1,"function":{"name":"two","arguments":"{"}}])).unwrap();
+        out.observe_tools(json!([{"id":"a","index":0,"function":{"arguments":"\"x\":1}"}}])).unwrap();
+        out.observe_tools(json!([{"id":"b","index":1,"function":{"arguments":"\"y\":2}"}}])).unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].arguments, "{\"x\":1}");
+        assert_eq!(out.tool_calls[1].arguments, "{\"y\":2}");
+    }
+
+    #[test]
+    fn tool_identity_diagnostics_do_not_include_payload() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"name":"test","arguments":r#"{"#}}])).unwrap();
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"arguments":r#"{"x":"#}}])).unwrap();
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"arguments":r#"1}"#}}])).unwrap();
+        assert_eq!(out.tool_argument_chunks, 3);
+        assert!(out.tool_id_seen && out.tool_index_seen);
+        assert_eq!(out.tool_diagnostic(), json!({"toolCalls":1,"toolChunks":3,"toolIdSeen":true,"toolIndexSeen":true,
+            "argumentBytes":7,"incompleteTools":0}));
+    }
+
+    #[test]
+    fn incomplete_tool_arguments_are_not_completed_by_the_guard() {
+        let mut balance = super::JsonBalance::default();
+        balance.feed("{\"query\":\"unterminated");
+        assert!(!balance.maybe_complete());
+        balance.feed("\"}");
+        assert!(balance.maybe_complete());
     }
 }
 
@@ -370,9 +513,8 @@ fn merge_usage(previous: Option<Value>, incoming: Value) -> Value {
 }
 
 fn complete_arguments(value: &str) -> bool {
-    !value.is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok()
+    serde_json::from_str::<Value>(value).is_ok_and(|value| value.is_object())
 }
-
 fn first_argument_key(value: &str) -> Option<&str> {
     let value = value
         .trim_start()
@@ -423,6 +565,8 @@ impl Output {
             tools_seen: false,
             tool_calls: Vec::new(),
             ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
         })
     }
 
@@ -555,6 +699,8 @@ impl Output {
             {
                 return Err(Error::http(502, "Trae 工具名称或标识无效"));
             }
+            self.tool_argument_chunks = self.tool_argument_chunks.saturating_add(1);
+            self.tool_id_seen |= !id.is_empty();
             let upstream_index = match call.get("index") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(
@@ -564,6 +710,7 @@ impl Output {
                         .ok_or_else(|| Error::http(502, "Trae 工具索引无效"))?,
                 ),
             };
+            self.tool_index_seen |= upstream_index.is_some();
             let arguments = function
                 .get("arguments")
                 .or_else(|| function.get("args"))
@@ -741,6 +888,11 @@ impl Output {
                         );
                     }
                     if let Err(error) = self.flush_tools() {
+                        self.diagnostic = Some(json!({
+                            "toolCalls": self.tool_calls.len(), "toolChunks": self.tool_argument_chunks,
+                            "toolIdSeen": self.tool_id_seen, "toolIndexSeen": self.tool_index_seen,
+                            "terminalSeen": true,
+                        }));
                         self.fail(error)?;
                     }
                 }
@@ -766,12 +918,32 @@ impl Output {
         !self.tool_calls.is_empty()
     }
 
+    pub fn tool_diagnostic(&self) -> Value {
+        json!({
+            "toolCalls": self.tool_calls.len(),
+            "toolChunks": self.tool_argument_chunks,
+            "toolIdSeen": self.tool_id_seen,
+            "toolIndexSeen": self.tool_index_seen,
+            "argumentBytes": self.tool_calls.iter().map(|call| call.arguments.len()).sum::<usize>(),
+            "incompleteTools": self.tool_calls.iter().filter(|call| !complete_arguments(&call.arguments)).count(),
+        })
+    }
+
     pub fn end(&mut self) -> Result<()> {
         if self.ended {
             return self.failure.clone().map_or(Ok(()), Err);
         }
         self.ended = true;
+        if self.failure.is_some() && !self.tool_calls.is_empty() {
+            let mut diagnostic = self.tool_diagnostic();
+            diagnostic["terminalSeen"] = self.terminal.into();
+            diagnostic["diagnostic"] = "trae_tool_protocol".into();
+            let _ = sdk::host("log", json!({
+                "level": "info", "message": "Trae 工具流诊断", "context": diagnostic,
+            }));
+        }
         if !self.terminal {
+            self.diagnostic = Some(self.tool_diagnostic());
             self.fail(
                 Error::http(502, "Trae 上游未给出完成事件即中断，回答可能不完整")
                     .with_code("trae_missing_terminal"),
