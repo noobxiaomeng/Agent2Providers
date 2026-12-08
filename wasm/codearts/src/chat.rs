@@ -2,7 +2,7 @@ use crate::{
     binding::Account,
     catalog,
     endpoints::{self, Target},
-    errors, signer, tool_names,
+    errors, reduction, signer, tool_names,
 };
 use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
@@ -88,23 +88,14 @@ pub fn forward(mut params: Value) -> Result<Value> {
         body["tool_choice"] = json!("required");
     }
     let restorer = tool_names::shorten(&mut body)?;
-    if let Some(rows) = body["messages"].as_array_mut() {
-        for row in rows {
-            if row["role"] == "assistant" {
-                if let Some(row) = row.as_object_mut() {
-                    row.remove("reasoning_content");
-                    row.remove("reasoningContent");
-                    row.remove("reasoning");
-                }
-            }
-        }
-    }
+    let reduction = reduction::prepare(&mut body)?;
+    reduction::observe(&reduction);
     let bytes = serde_json::to_vec(&body).map_err(|_| errors::invalid("CodeArts 请求无法编码"))?;
     drop(body);
-    if bytes.len() > 10 * 1024 * 1024 {
-        let size_mib = ((bytes.len() as f64 / (1024.0 * 1024.0)) * 10.0).ceil() / 10.0;
+    if bytes.len() > reduction::LIMIT {
+        let size_mib = bytes.len() as f64 / 1_000_000.0;
         return Err(errors::invalid(&format!(
-            "CodeArts 请求约 {size_mib:.1} MiB，超过上游 10 MiB 上限；请压缩上下文或新建会话后重试"
+            "CodeArts 请求减载后约 {size_mib:.1} MB，仍超过 9.9 MB 上限；请压缩上下文或新建会话后重试"
         )));
     }
     account.sync_unchanged()?;
