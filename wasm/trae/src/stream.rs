@@ -291,6 +291,27 @@ mod tests {
     }
 
     #[test]
+    fn tool_failure_diagnostic_is_available_before_stream_error_delivery() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{
+            "id": "call-1", "index": 0,
+            "function": {"name": "read", "arguments": "{\"path\":"}
+        }])).unwrap();
+        out.fail(Error::http(502, "synthetic incomplete tool")).unwrap();
+        assert_eq!(out.diagnostic.as_ref().unwrap()["diagnostic"], json!("trae_tool_protocol"));
+        assert_eq!(out.diagnostic.as_ref().unwrap()["incompleteTools"], json!(1));
+        assert_eq!(out.diagnostic.as_ref().unwrap()["terminalSeen"], json!(false));
+        assert!(!out.diagnostic.as_ref().unwrap().to_string().contains("path"));
+    }
+
+    #[test]
     fn incomplete_tool_arguments_are_not_completed_by_the_guard() {
         let mut balance = super::JsonBalance::default();
         balance.feed("{\"query\":\"unterminated");
@@ -660,10 +681,17 @@ impl Output {
 
     pub fn fail(&mut self, error: Error) -> Result<()> {
         if self.failure.is_none() {
-            if self.started {
-                sdk::stream_event(&errors::stream(&error))?;
-            }
             self.failure = Some(error);
+            let mut diagnostic = self.tool_diagnostic();
+            diagnostic["terminalSeen"] = self.terminal.into();
+            diagnostic["diagnostic"] = "trae_tool_protocol".into();
+            let _ = sdk::host("log", json!({
+                "level": "info", "message": "Trae 工具流诊断", "context": diagnostic.clone(),
+            }));
+            self.diagnostic = Some(diagnostic);
+            if self.started {
+                sdk::stream_event(&errors::stream(self.failure.as_ref().unwrap()))?;
+            }
         }
         Ok(())
     }
@@ -934,13 +962,8 @@ impl Output {
             return self.failure.clone().map_or(Ok(()), Err);
         }
         self.ended = true;
-        if self.failure.is_some() && !self.tool_calls.is_empty() {
-            let mut diagnostic = self.tool_diagnostic();
-            diagnostic["terminalSeen"] = self.terminal.into();
-            diagnostic["diagnostic"] = "trae_tool_protocol".into();
-            let _ = sdk::host("log", json!({
-                "level": "info", "message": "Trae 工具流诊断", "context": diagnostic,
-            }));
+        if self.failure.is_some() && !self.tool_calls.is_empty() && self.diagnostic.is_none() {
+            self.diagnostic = Some(self.tool_diagnostic());
         }
         if !self.terminal {
             self.diagnostic = Some(self.tool_diagnostic());
