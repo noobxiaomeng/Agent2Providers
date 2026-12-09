@@ -2,7 +2,7 @@ use crate::{
     binding::Account,
     catalog,
     endpoints::{self, Target},
-    errors, reduction, signer, tool_names,
+    errors, reduction, signer, terminal, tool_names,
 };
 use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
@@ -102,6 +102,8 @@ pub fn forward(mut params: Value) -> Result<Value> {
     account.readable()?;
     let session = sdk::host("codearts.session.open", json!({}))?;
     let mut started = false;
+    let mut terminal_state = terminal::State::default();
+    let mut terminal_metadata = terminal::Metadata::default();
     let outcome = (|| {
         let id = session["id"]
             .as_str()
@@ -141,6 +143,7 @@ pub fn forward(mut params: Value) -> Result<Value> {
         let headers = signer::signed_request("POST", &target, &account.credential, &bytes)?;
         let mut response = sdk::http::open_raw("POST", &target.url(), headers, Some(&bytes))
             .map_err(errors::transport)?;
+        terminal_metadata = terminal::Metadata::capture(&response);
         if response.status != 200 {
             let status = response.status;
             let payload = response.bytes(256 * 1024).map_err(errors::transport)?;
@@ -167,13 +170,16 @@ pub fn forward(mut params: Value) -> Result<Value> {
                 return Err(errors::limited("CodeArts 输出超过流式大小上限"));
             }
             received += bytes.len();
+            terminal_state.chunk(sdk::now().max(0) as u64);
             for event in decoder.push(&bytes)? {
                 if event.trim() == "[DONE]" {
+                    terminal_state.done = true;
                     done = true;
                     break;
                 }
                 let mut value: Value = serde_json::from_str(&event)
                     .map_err(|_| errors::protocol("CodeArts 回答事件无效"))?;
+                terminal_state.event(&value);
                 if errors::failure(&value) {
                     return Err(errors::classified(200, &value, &account.credential.secrets()));
                 }
@@ -216,6 +222,8 @@ pub fn forward(mut params: Value) -> Result<Value> {
         }
         Ok(Value::Null)
     })();
+    let outcome_label = if outcome.is_ok() { "success" } else { "error" };
+    terminal::observe_with_metadata(&terminal_state, sdk::now().max(0) as u64, outcome_label, None, terminal_metadata);
     let cleanup = sdk::host("codearts.session.close", json!({}));
     let result = outcome.and_then(|value| cleanup.map(|_| value));
     match result {

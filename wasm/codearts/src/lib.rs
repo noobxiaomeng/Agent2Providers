@@ -22,6 +22,7 @@ mod network;
 mod reduction;
 mod refresh;
 mod signer;
+mod terminal;
 mod tool_names;
 mod util;
 mod welfare;
