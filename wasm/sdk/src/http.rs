@@ -7,6 +7,8 @@ pub struct Response {
     pub status: u16,
     pub headers: Value,
     pub headers_raw: Vec<(String, String)>,
+    /// 这次连接用的 HTTP 版本（h1 / h2 / unknown）。它在宿主回包的顶层，不是响应头。
+    pub http_version: String,
     id: String,
     done: bool,
 }
@@ -238,6 +240,12 @@ fn response(result: Value) -> Result<Response> {
             .ok_or_else(|| Error::new("网络回应缺少状态码"))?,
         headers: result["headers"].clone(),
         headers_raw,
+        // 只认这两种；老宿主的回包里没有这个字段，按 unknown 算
+        http_version: match result["http_version"].as_str() {
+            Some("h1") => "h1",
+            Some("h2") => "h2",
+            _ => "unknown",
+        }.to_string(),
         id: result["id"].as_str().ok_or_else(|| Error::new("网络回应缺少连接标识"))?.to_string(),
         done: false,
     })
@@ -278,6 +286,23 @@ impl Response {
 impl Drop for Response {
     fn drop(&mut self) {
         if !self.done { let _ = host("http.close", json!({ "id": self.id })); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 宿主在 `http.open` 回包的顶层给了 `http_version`。去 `headers` 里找是找不到的
+    /// （它不是响应头）——CodeArts 的终止诊断因此一直是 unknown。老宿主没有这个字段时按 unknown 算。
+    #[test]
+    fn the_response_carries_the_http_version_from_the_open_result() {
+        let opened = response(json!({ "status": 200, "headers": { "server": "CW" }, "id": "wasm-1", "http_version": "h2" })).unwrap();
+        assert_eq!(opened.http_version, "h2");
+        assert_eq!(opened.status, 200);
+        assert_eq!(opened.header_values("server"), vec!["CW"]);
+        let legacy = response(json!({ "status": 502, "headers": {}, "id": "wasm-2" })).unwrap();
+        assert_eq!(legacy.http_version, "unknown", "老宿主没有这个字段");
     }
 }
 
