@@ -25,15 +25,23 @@ pub fn prepare(body: &mut Value) -> Result<Report, agent2api_wasm_sdk::Error> {
     })
 }
 
+/// 清掉的部分占到原请求的一半以上，或者减完还贴着、超过上限（九成以上），才值得记一笔。
+/// 绝大多数请求都会清掉一两成历史思考，逐条记只是刷屏（12-09 留存窗口里 2,447 条，
+/// 清掉的部分多在 13%–30%，最大的一条减完才 2.85 MB，离 9.9 MB 的上限很远）。
+pub fn notable(report: &Report) -> bool {
+    let cleared = report.before.saturating_sub(report.after);
+    report.before > 0 && cleared * 2 >= report.before || report.after * 10 >= LIMIT * 9
+}
+
 pub fn observe(report: &Report) {
-    if report.reasoning == 0 && report.after <= LIMIT {
+    if !notable(report) {
         return;
     }
-    // 仅固定类别与数值；不带正文、工具参数、账号或请求地址。
+    // 仅固定类别与数值；不带正文、工具参数、账号或请求地址。级别用 debug：默认日志只留失败类。
     let _ = sdk::host(
         "log",
         json!({
-            "level": "info", "message": "CodeArts 请求减载诊断", "context": {
+            "level": "debug", "message": "CodeArts 请求减载诊断", "context": {
                 "diagnostic":"codearts_request_reduction",
                 "beforeBytes":report.before,
                 "afterBytes":report.after,
@@ -147,5 +155,24 @@ mod tests {
         let report = prepare(&mut body).unwrap();
         assert_eq!(0, report.reasoning);
         assert!(report.after > LIMIT);
+    }
+
+    /// 线上真实出现过的形状（12-09 留存窗口的前几条）：清掉一两成的都不记。
+    #[test]
+    fn ordinary_drops_are_not_logged() {
+        for (before, after) in [(589_225, 503_571), (1_628_123, 1_413_519), (594_552, 508_698), (1_000_000, 999_000)] {
+            assert!(!notable(&Report { before, after, reasoning: 88 }), "{before} -> {after}");
+        }
+        assert!(!notable(&Report { before: 0, after: 0, reasoning: 0 }), "空请求没什么可记");
+    }
+
+    #[test]
+    fn clearing_half_or_coming_near_the_limit_is_logged() {
+        assert!(notable(&Report { before: 473_967, after: 214_862, reasoning: 38 }), "清掉一半以上");
+        assert!(notable(&Report { before: 1_000_000, after: 500_000, reasoning: 3 }), "刚好一半也算");
+        assert!(!notable(&Report { before: 1_000_000, after: 500_001, reasoning: 3 }), "差一个字节不到一半");
+        assert!(notable(&Report { before: LIMIT * 2, after: LIMIT * 9 / 10, reasoning: 0 }), "减完还贴着上限");
+        assert!(notable(&Report { before: LIMIT * 2, after: LIMIT + 1, reasoning: 0 }), "减完仍超限");
+        assert!(!notable(&Report { before: LIMIT, after: LIMIT * 9 / 10 - 1, reasoning: 0 }), "离上限还远");
     }
 }

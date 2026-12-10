@@ -51,11 +51,9 @@ pub struct Metadata {
 
 impl Metadata {
     pub fn capture(response: &http::Response) -> Self {
-        let version = match response.headers.get("http_version").and_then(Value::as_str) {
-            Some("h1") => "h1", Some("h2") => "h2", _ => "unknown",
-        }.to_string();
         Self {
-            http_status: response.status, http_version: version,
+            http_status: response.status,
+            http_version: response.http_version.clone(),
             server: bounded(response.header_values("server").last()),
             via: bounded(response.header_values("via").last()),
             server_timing: bounded(response.header_values("server-timing").last()),
@@ -75,10 +73,16 @@ fn observe_outcome(state: &State, now_ms: u64, outcome: &str, read_error: Option
     });
 }
 
+/// 这条终止诊断该用什么级别：出错的才留在默认日志里（warn 桶 1,000 行，留得住）；
+/// 正常收尾每个流都有一条，降到 debug，不再把 info 桶的留存窗口压到两小时以内。
+pub fn level(outcome: &str, read_error: Option<&str>) -> &'static str {
+    if outcome == "success" && read_error.is_none() { "debug" } else { "warn" }
+}
+
 pub fn observe_with_metadata(state: &State, now_ms: u64, outcome: &str, read_error: Option<&str>, metadata: Metadata) {
     observe_outcome(state, now_ms, outcome, read_error, metadata, |context| {
         let _ = sdk::host("log", json!({
-            "level": "info", "message": "CodeArts 流式终止诊断", "context": context,
+            "level": level(outcome, read_error), "message": "CodeArts 流式终止诊断", "context": context,
         }));
     });
 }
@@ -152,5 +156,14 @@ mod tests {
         assert_eq!(value["doneSeen"], json!(false));
         assert_eq!(value["lastChunkAfterMs"], json!(40));
         assert_eq!(value["readError"], json!("unexpected_eof"));
+    }
+
+    #[test]
+    fn only_failed_terminal_diagnostics_stay_in_the_default_log() {
+        assert_eq!(level("success", None), "debug", "正常收尾降到 debug");
+        assert_eq!(level("success", Some("unexpected_eof")), "warn", "读失败过就不算正常收尾");
+        assert_eq!(level("error", None), "warn");
+        assert_eq!(level("error", Some("timeout")), "warn");
+        assert_eq!(level("cleanup_error", None), "warn");
     }
 }
