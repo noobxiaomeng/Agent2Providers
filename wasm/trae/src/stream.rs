@@ -197,8 +197,16 @@ mod tests {
         delta.merge_arguments("{\"path\":").unwrap();
         delta.merge_arguments("\"a\"}").unwrap();
         assert_eq!(delta.arguments, "{\"path\":\"a\"}");
+        // 上游 290f5d9（#52）起：累积缓冲停在值位置（`:` 之后）时，
+        // 进来的完整对象按嵌套值追加，不再当「整包重发」替换掉外层缓冲——
+        // 这正是 #52 修的「嵌套对象与外层同首键时误覆盖外层缓冲」。
+        let mut nested = ToolCall::default();
+        nested.merge_arguments("{\"path\":").unwrap();
+        nested.merge_arguments("{\"path\":\"b\"}").unwrap();
+        assert_eq!(nested.arguments, "{\"path\":{\"path\":\"b\"}");
+        // 不在值位置时，整包重发照旧替换。
         let mut resend = ToolCall::default();
-        resend.merge_arguments("{\"path\":").unwrap();
+        resend.merge_arguments("{\"path\":\"a\"}").unwrap();
         resend.merge_arguments("{\"path\":\"b\"}").unwrap();
         assert_eq!(resend.arguments, "{\"path\":\"b\"}");
     }
@@ -235,7 +243,13 @@ mod tests {
         let mut call = ToolCall::default();
         call.merge_arguments(r#"{"command":"#).unwrap();
         call.merge_arguments(r#"{"command":"ls","description":"verify"}"#).unwrap();
-        assert_eq!(call.arguments, r#"{"command":"ls","description":"verify"}"#);
+        // 上游 290f5d9（#52）起：值位置上的完整对象按嵌套值追加，不替换外层缓冲。
+        assert_eq!(call.arguments, r#"{"command":{"command":"ls","description":"verify"}"#);
+        // 不在值位置（已是完整对象）时，整包重发照旧替换。
+        let mut resend = ToolCall::default();
+        resend.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        resend.merge_arguments(r#"{"command":"ls","description":"verify"}"#).unwrap();
+        assert_eq!(resend.arguments, r#"{"command":"ls","description":"verify"}"#);
     }
 
     #[test]
@@ -1007,7 +1021,7 @@ impl Output {
 }
 
 #[cfg(test)]
-mod tests {
+mod upstream_regression_tests {
     use super::*;
 
     fn merge(pieces: &[&str]) -> ToolCall {
@@ -1057,6 +1071,13 @@ mod tests {
                 failure: None, usage: None, reasoning: String::new(), reasoning_chars: 0,
                 last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
                 tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
+                // 本分支给 Output 加的结算与诊断字段：上游这两个回归用例只验证
+                // 「非对象参数必须被拒」，这些字段留空即可。
+                settlement: None,
+                tool_argument_chunks: 0,
+                tool_id_seen: false,
+                tool_index_seen: false,
+                diagnostic: None,
             };
             assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
         }
