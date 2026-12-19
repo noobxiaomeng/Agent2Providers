@@ -1,0 +1,97 @@
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "antigravity.acp.v1",
+    "accounts.cas.v1", "accounts.identity.v1", "clock.v1", "random.v1",
+    "locks.v1", "state.v1", "catalog.v1", "chat.stream.v1",
+    "login.forms.v1", "errors.v1",
+    "settings.v1", "settings.schema.v1", "tasks.v1",
+    "resources.v1", "resources.fetch-public.v1", "desktop.launch.v1"
+  ],
+  "origins": [],
+  "desktop_launch": {
+    "version": 1,
+    "clients": [
+      {
+        "id": "classic", "label": "Antigravity", "platform": "windows",
+        "executables": ["Antigravity.exe", "antigravity.exe"],
+        "locations": [
+          {"root":"local_app_data","path":"Programs/Antigravity/Antigravity.exe"},
+          {"root":"local_app_data","path":"Antigravity/Antigravity.exe"},
+          {"root":"program_files","path":"Antigravity/Antigravity.exe"},
+          {"root":"program_files_x86","path":"Antigravity/Antigravity.exe"}
+        ],
+        "identity": {"kind":"pe_product","values":["Antigravity"],"minimum_version":[2,0,0],"absent":["resources/app/product.json"]},
+        "hot_switch": {"service_executables":["language_server.exe","language_server_windows_x64.exe"],"respawn_timeout_ms":15000},
+        "proxy_launch": {"kind":"chromium_env"},
+        "resources": [
+          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}}
+        ]
+      },
+      {
+        "id": "ide", "label": "Antigravity IDE", "platform": "windows",
+        "executables": ["Antigravity.exe", "Antigravity IDE.exe", "antigravity-ide.exe", "antigravity_ide.exe"],
+        "locations": [
+          {"root":"local_app_data","path":"Programs/Antigravity IDE/Antigravity IDE.exe"},
+          {"root":"local_app_data","path":"Programs/Antigravity IDE/Antigravity.exe"},
+          {"root":"local_app_data","path":"Programs/antigravity-ide/antigravity-ide.exe"},
+          {"root":"local_app_data","path":"Programs/antigravity_ide/antigravity_ide.exe"},
+          {"root":"local_app_data","path":"Programs/Antigravity/Antigravity.exe"},
+          {"root":"local_app_data","path":"Antigravity IDE/Antigravity IDE.exe"},
+          {"root":"local_app_data","path":"Antigravity IDE/Antigravity.exe"},
+          {"root":"program_files","path":"Antigravity IDE/Antigravity IDE.exe"},
+          {"root":"program_files","path":"Antigravity IDE/Antigravity.exe"},
+          {"root":"program_files","path":"Antigravity/Antigravity.exe"}
+        ],
+        "identity": {"kind":"json_product","path":"resources/app/product.json","field":"nameShort","values":["Antigravity IDE"]},
+        "proxy_launch": {"kind":"chromium_env"},
+        "resources": [
+          {"id":"state","label":"Antigravity IDE 登录状态","storage":{"kind":"sqlite",
+            "location":{"root":"app_data","path":"Antigravity IDE/User/globalStorage/state.vscdb"},
+            "variants":[
+              {"root":"app_data","path":"antigravity-ide/User/globalStorage/state.vscdb"},
+              {"root":"app_data","path":"antigravity_ide/User/globalStorage/state.vscdb"},
+              {"root":"installation","path":"data/user-data/User/globalStorage/state.vscdb"}
+            ],
+            "table":"ItemTable","key_column":"key","value_column":"value",
+            "keys":["antigravityUnifiedStateSync.oauthToken","antigravityUnifiedStateSync.userStatus","antigravityUnifiedStateSync.enterprisePreferences","antigravityOnboarding","jetskiStateSync.agentManagerInitState"]}}
+        ]
+      },
+      {
+        "id": "cli", "label": "Antigravity CLI (agy)", "platform": "windows",
+        "switch_only": true,
+        "executables": ["agy.exe"],
+        "locations": [
+          {"root":"local_app_data","path":"agy/bin/agy.exe"},
+          {"root":"local_app_data","path":"Programs/Antigravity/bin/agy.exe"},
+          {"root":"local_app_data","path":"magpie-agy-cli/agy.exe"},
+          {"root":"home","path":".local/bin/agy.exe"},
+          {"root":"home","path":".gemini/bin/agy.exe"},
+          {"root":"program_files","path":"agy/agy.exe"},
+          {"root":"program_files","path":"agy/bin/agy.exe"}
+        ],
+        "identity": {"kind":"authenticode","signers":["Google LLC"]},
+        "resources": [
+          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}}
+        ]
+      },
+      {
+        "id": "cli-linux", "label": "Antigravity CLI (agy)", "platform": "linux",
+        "switch_only": true,
+        "executables": ["agy"],
+        "locations": [
+          {"root":"home","path":".local/bin/agy"},
+          {"root":"home","path":".gemini/bin/agy"},
+          {"root":"home","path":".local/share/magpie-agy-cli/agy"}
+        ],
+        "identity": {"kind":"elf_executable"},
+        "resources": [
+          {"id":"oauth","label":"Antigravity CLI 登录凭证","storage":{"kind":"json_file","location":{"root":"home","path":".gemini/antigravity-cli/antigravity-oauth-token"},"create":true,"fields":["token","auth_method","id_token","id_token_email"]}}
+        ]
+      }
+    ]
+  },
+  "memory_mib": 128,
+  "concurrency": 8
+}

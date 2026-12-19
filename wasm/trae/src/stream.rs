@@ -1,0 +1,1085 @@
+//! Trae output/token_usage/done → 标准Chat SSE。usage仅投影已给字段，不估算零值。
+//! 首有效输出（含工具调用）即发head；开始后错误不重放。error后只收真实usage，done/EOF均不改成功。
+
+use super::{errors, events::Event, util};
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+
+pub struct Output {
+    id: String,
+    model: String,
+    created: i64,
+    pub started: bool,
+    pub terminal: bool,
+    pub failure: Option<Error>,
+    usage: Option<Value>,
+    pub settlement: Option<Value>,
+    reasoning: String,
+    reasoning_chars: usize,
+    last_reasoning: String,
+    last_keepalive: Option<i64>,
+    tools_seen: bool,
+    tool_calls: Vec<ToolCall>,
+    ended: bool,
+    tool_argument_chunks: u32,
+    tool_id_seen: bool,
+    tool_index_seen: bool,
+    diagnostic: Option<Value>,
+}
+
+#[derive(Default)]
+struct JsonBalance {
+    braces: usize,
+    brackets: usize,
+    in_string: bool,
+    escaped: bool,
+    has_non_ws: bool,
+    malformed: bool,
+}
+
+impl JsonBalance {
+    fn feed(&mut self, piece: &str) {
+        for byte in piece.bytes() {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                if !byte.is_ascii_whitespace() {
+                    self.has_non_ws = true;
+                }
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'{' => self.braces += 1,
+                    b'}' => {
+                        if self.braces == 0 {
+                            self.malformed = true;
+                        } else {
+                            self.braces -= 1;
+                        }
+                    }
+                    b'[' => self.brackets += 1,
+                    b']' => {
+                        if self.brackets == 0 {
+                            self.malformed = true;
+                        } else {
+                            self.brackets -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn maybe_complete(&self) -> bool {
+        self.has_non_ws
+            && !self.malformed
+            && !self.in_string
+            && self.braces == 0
+            && self.brackets == 0
+    }
+}
+
+#[derive(Default)]
+struct ToolCall {
+    id: String,
+    upstream_index: Option<u64>,
+    name: String,
+    arguments: String,
+    balance: JsonBalance,
+    complete: Option<bool>,
+}
+
+impl ToolCall {
+    fn is_complete(&mut self) -> bool {
+        if !self.balance.maybe_complete() {
+            return false;
+        }
+        *self
+            .complete
+            .get_or_insert_with(|| complete_arguments(&self.arguments))
+    }
+
+    fn expects_value_position(&self) -> bool {
+        !self.balance.in_string
+            && matches!(
+                self.arguments.trim_end().as_bytes().last(),
+                Some(b':' | b',' | b'[')
+            )
+    }
+
+    fn expects_delta(&self) -> bool {
+        self.balance.in_string || self.expects_value_position()
+    }
+
+    fn append(&mut self, piece: &str) -> Result<()> {
+        if self.arguments.len().saturating_add(piece.len()) > MAX_TOOL_BUFFER {
+            return Err(Error::http(502, "Trae 工具参数超过受控缓冲大小"));
+        }
+        self.arguments.push_str(piece);
+        self.balance.feed(piece);
+        self.complete = None;
+        Ok(())
+    }
+
+    fn merge_arguments(&mut self, incoming: &str) -> Result<()> {
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        if self.arguments.is_empty() {
+            return self.append(incoming);
+        }
+        // 仅忽略已完整 JSON 对象的重复快照，不因短前缀（如 `{`、`{"`）静默吞掉增量片段。
+        if self.arguments == incoming && self.is_complete() {
+            return Ok(());
+        }
+        if incoming.len() > self.arguments.len()
+            && incoming.starts_with(self.arguments.as_str())
+            && !self.expects_value_position()
+        {
+            let suffix = &incoming[self.arguments.len()..];
+            return self.append(suffix);
+        }
+        if !self.expects_delta() && resent_arguments(&self.arguments, incoming) {
+            self.arguments.clear();
+            self.balance = JsonBalance::default();
+            return self.append(incoming);
+        }
+        self.append(incoming)
+    }
+}
+
+const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
+const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
+const TOOL_KEEPALIVE_INTERVAL_MS: i64 = 5_000;
+
+/// 只有收尾帧（带 finish_reason）和纯 usage 帧携带 usage；中间帧（含工具调用帧）不带。
+/// 工具帧若带走 usage，Done 里随后的结算回查就没有对象可补，缓存读数会静默丢失。
+fn frame_carries_usage(finish: bool, only_usage: bool) -> bool {
+    finish || only_usage
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::frame_carries_usage;
+
+    #[test]
+    fn tool_call_frame_does_not_carry_usage() {
+        assert!(!frame_carries_usage(false, false), "工具帧/内容帧不得带走 usage");
+    }
+
+    #[test]
+    fn final_frame_and_usage_only_frame_carry_usage() {
+        assert!(frame_carries_usage(true, false));
+        assert!(frame_carries_usage(false, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_arguments_must_be_a_json_object() {
+        assert!(complete_arguments(r#"{"command":"ls"}"#));
+        for value in [r#""tail""#, "123", "true", "null", "[]"] {
+            assert!(!complete_arguments(value), "non-object tool arguments must be rejected: {value}");
+        }
+    }
+
+    #[test]
+    fn ordinary_deltas_and_resends_keep_their_existing_semantics() {
+        let mut delta = ToolCall::default();
+        delta.merge_arguments("{\"path\":").unwrap();
+        delta.merge_arguments("\"a\"}").unwrap();
+        assert_eq!(delta.arguments, "{\"path\":\"a\"}");
+        // 上游 290f5d9（#52）起：累积缓冲停在值位置（`:` 之后）时，
+        // 进来的完整对象按嵌套值追加，不再当「整包重发」替换掉外层缓冲——
+        // 这正是 #52 修的「嵌套对象与外层同首键时误覆盖外层缓冲」。
+        let mut nested = ToolCall::default();
+        nested.merge_arguments("{\"path\":").unwrap();
+        nested.merge_arguments("{\"path\":\"b\"}").unwrap();
+        assert_eq!(nested.arguments, "{\"path\":{\"path\":\"b\"}");
+        // 不在值位置时，整包重发照旧替换。
+        let mut resend = ToolCall::default();
+        resend.merge_arguments("{\"path\":\"a\"}").unwrap();
+        resend.merge_arguments("{\"path\":\"b\"}").unwrap();
+        assert_eq!(resend.arguments, "{\"path\":\"b\"}");
+    }
+
+    #[test]
+    fn incomplete_suffix_after_complete_object_is_rejected_by_the_guard() {
+        let mut call = ToolCall::default();
+        call.merge_arguments("{\"path\":\"a\"}").unwrap();
+        call.merge_arguments(",\"recursive\":true}").unwrap();
+        assert!(!complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn complete_object_then_delta_is_not_silently_dropped() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        call.merge_arguments(r#","recursive":true}"#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls"},"recursive":true}"#);
+        assert!(!complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn standalone_json_string_delta_does_not_replace_accumulated_arguments() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls","description":"#).unwrap();
+        call.merge_arguments(r#""explain""#).unwrap();
+        call.merge_arguments("}").unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls","description":"explain"}"#);
+        assert!(complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn complete_argument_packet_may_replace_partial_object() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"#).unwrap();
+        call.merge_arguments(r#"{"command":"ls","description":"verify"}"#).unwrap();
+        // 上游 290f5d9（#52）起：值位置上的完整对象按嵌套值追加，不替换外层缓冲。
+        assert_eq!(call.arguments, r#"{"command":{"command":"ls","description":"verify"}"#);
+        // 不在值位置（已是完整对象）时，整包重发照旧替换。
+        let mut resend = ToolCall::default();
+        resend.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        resend.merge_arguments(r#"{"command":"ls","description":"verify"}"#).unwrap();
+        assert_eq!(resend.arguments, r#"{"command":"ls","description":"verify"}"#);
+    }
+
+    #[test]
+    fn bare_scalar_after_complete_object_is_not_a_replacement_packet() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls"}"#).unwrap();
+        call.merge_arguments(r#""tail""#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls"}"tail""#);
+    }
+
+    #[test]
+    fn issue_shaped_standalone_string_delta_is_appended() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"ls","description":"#).unwrap();
+        call.merge_arguments(r#""核实三个仓库的归属与默认分支""#).unwrap();
+        call.merge_arguments("}").unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls","description":"核实三个仓库的归属与默认分支"}"#);
+        assert!(complete_arguments(&call.arguments));
+    }
+
+    #[test]
+    fn scalar_delta_is_not_an_argument_packet() {
+        let mut call = ToolCall::default();
+        call.merge_arguments(r#"{"command":"#).unwrap();
+        call.merge_arguments(r#""ls""#).unwrap();
+        assert_eq!(call.arguments, r#"{"command":"ls""#);
+    }
+
+    #[test]
+    fn resent_arguments_rejects_bare_scalars() {
+        assert!(!resent_arguments(r#"{"command":""#, r#""tail""#));
+        assert!(resent_arguments(r#"{"command":""#, r#"{"command":"ls"}"#));
+    }
+
+    #[test]
+    fn multiple_tool_calls_keep_their_own_arguments() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{"id":"a","index":0,"function":{"name":"one","arguments":"{"}}])).unwrap();
+        out.observe_tools(json!([{"id":"b","index":1,"function":{"name":"two","arguments":"{"}}])).unwrap();
+        out.observe_tools(json!([{"id":"a","index":0,"function":{"arguments":"\"x\":1}"}}])).unwrap();
+        out.observe_tools(json!([{"id":"b","index":1,"function":{"arguments":"\"y\":2}"}}])).unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].arguments, "{\"x\":1}");
+        assert_eq!(out.tool_calls[1].arguments, "{\"y\":2}");
+    }
+
+    #[test]
+    fn tool_identity_diagnostics_do_not_include_payload() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"name":"test","arguments":r#"{"#}}])).unwrap();
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"arguments":r#"{"x":"#}}])).unwrap();
+        out.observe_tools(json!([{"id":"c1","index":0,"function":{"arguments":r#"1}"#}}])).unwrap();
+        assert_eq!(out.tool_argument_chunks, 3);
+        assert!(out.tool_id_seen && out.tool_index_seen);
+        assert_eq!(out.tool_diagnostic(), json!({"toolCalls":1,"toolChunks":3,"toolIdSeen":true,"toolIndexSeen":true,
+            "argumentBytes":7,"incompleteTools":0}));
+    }
+
+    #[test]
+    fn tool_failure_diagnostic_is_available_before_stream_error_delivery() {
+        let mut out = Output {
+            id: "test".into(), model: "test".into(), created: 0,
+            started: false, terminal: false, failure: None, usage: None, settlement: None,
+            reasoning: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            last_keepalive: None, tools_seen: false, tool_calls: Vec::new(), ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        };
+        out.observe_tools(json!([{
+            "id": "call-1", "index": 0,
+            "function": {"name": "read", "arguments": "{\"path\":"}
+        }])).unwrap();
+        out.fail(Error::http(502, "synthetic incomplete tool")).unwrap();
+        assert_eq!(out.diagnostic.as_ref().unwrap()["diagnostic"], json!("trae_tool_protocol"));
+        assert_eq!(out.diagnostic.as_ref().unwrap()["incompleteTools"], json!(1));
+        assert_eq!(out.diagnostic.as_ref().unwrap()["terminalSeen"], json!(false));
+        assert!(!out.diagnostic.as_ref().unwrap().to_string().contains("path"));
+    }
+
+    #[test]
+    fn incomplete_tool_arguments_are_not_completed_by_the_guard() {
+        let mut balance = super::JsonBalance::default();
+        balance.feed("{\"query\":\"unterminated");
+        assert!(!balance.maybe_complete());
+        balance.feed("\"}");
+        assert!(balance.maybe_complete());
+    }
+}
+
+fn has_at_least_chars(text: &str, min: usize) -> bool {
+    text.len() >= min && text.chars().nth(min - 1).is_some()
+}
+
+fn usage(value: &Value) -> Option<Value> {
+    let value = value
+        .get("usage")
+        .filter(|v| v.is_object())
+        .unwrap_or(value);
+    let mut out = json!({});
+    for key in [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "promptTokens",
+        "completionTokens",
+        "totalTokens",
+        "inputTokens",
+        "outputTokens",
+        "reasoning_tokens",
+        "cached_tokens",
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+        "prompt_cache_hit_tokens",
+    ] {
+        if let Some(v) = util::integer(&value[key]).filter(|v| *v >= 0) {
+            out[key] = json!(v);
+        }
+    }
+    for key in [
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "input_tokens_details",
+        "output_tokens_details",
+    ] {
+        let mut details = json!({});
+        for field in [
+            "cached_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+            "audio_tokens",
+            "accepted_prediction_tokens",
+            "rejected_prediction_tokens",
+        ] {
+            if let Some(v) = value
+                .get(key)
+                .and_then(|d| d.get(field))
+                .and_then(util::integer)
+                .filter(|v| *v >= 0)
+            {
+                details[field] = json!(v);
+            }
+        }
+        if details.as_object().is_some_and(|d| !d.is_empty()) {
+            out[key] = details;
+        }
+    }
+    for (target, aliases) in [
+        (
+            "prompt_tokens",
+            &[
+                "prompt_tokens",
+                "input_tokens",
+                "promptTokens",
+                "inputTokens",
+            ][..],
+        ),
+        (
+            "completion_tokens",
+            &[
+                "completion_tokens",
+                "output_tokens",
+                "completionTokens",
+                "outputTokens",
+            ][..],
+        ),
+        ("total_tokens", &["total_tokens", "totalTokens"][..]),
+        (
+            "cache_read_input_tokens",
+            &["cache_read_input_tokens", "cacheReadInputTokens"][..],
+        ),
+        (
+            "cache_creation_input_tokens",
+            &["cache_creation_input_tokens", "cacheCreationInputTokens"][..],
+        ),
+    ] {
+        let mut zero = None;
+        let count = aliases
+            .iter()
+            .filter_map(|key| util::integer(&value[*key]))
+            .filter(|n| *n >= 0)
+            .find(|n| {
+                if *n == 0 {
+                    zero = Some(0);
+                    false
+                } else {
+                    true
+                }
+            })
+            .or(zero);
+        if let Some(count) = count {
+            out[target] = json!(count);
+        }
+    }
+    if let Some(thought) = util::integer(&value["reasoning_tokens"]).filter(|n| *n >= 0) {
+        if !out["completion_tokens_details"].is_object() {
+            out["completion_tokens_details"] = json!({});
+        }
+        if out["completion_tokens_details"]["reasoning_tokens"].is_null() {
+            out["completion_tokens_details"]["reasoning_tokens"] = json!(thought);
+        }
+    }
+    let read = [
+        out.pointer("/prompt_tokens_details/cached_tokens"),
+        out.pointer("/input_tokens_details/cached_tokens"),
+        out.get("cached_tokens"),
+        out.get("prompt_cache_hit_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(util::integer)
+    .filter(|n| *n >= 0)
+    .max();
+    if let Some(read) = read {
+        if !out["prompt_tokens_details"].is_object() {
+            out["prompt_tokens_details"] = json!({});
+        }
+        out["prompt_tokens_details"]["cached_tokens"] = json!(read);
+    }
+    if let Some((prompt, completion)) = out["prompt_tokens"]
+        .as_i64()
+        .zip(out["completion_tokens"].as_i64())
+    {
+        out["total_tokens"] = json!(out["total_tokens"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(prompt.saturating_add(completion)));
+    }
+    let known = [
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "cached_tokens",
+        "prompt_cache_hit_tokens",
+    ]
+    .iter()
+    .any(|key| out.get(*key).is_some())
+        || out
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .is_some()
+        || out.pointer("/input_tokens_details/cached_tokens").is_some()
+        || out
+            .pointer("/prompt_tokens_details/cache_write_tokens")
+            .is_some();
+    if !known && out.as_object().is_some_and(|fields| !fields.is_empty()) {
+        out["magpie_cache_unknown"] = json!(true);
+    }
+    out.as_object()
+        .filter(|v| !v.is_empty())
+        .map(|_| out.clone())
+}
+
+fn merge_usage(previous: Option<Value>, incoming: Value) -> Value {
+    let mut previous = previous.unwrap_or_else(|| json!({}));
+    if incoming.get("prompt_tokens").is_some() || incoming.get("completion_tokens").is_some() {
+        previous
+            .as_object_mut()
+            .map(|fields| fields.remove("total_tokens"));
+    }
+    let names_cache = incoming.get("cache_read_input_tokens").is_some()
+        || incoming.get("cache_creation_input_tokens").is_some()
+        || incoming.get("cached_tokens").is_some()
+        || incoming.get("prompt_cache_hit_tokens").is_some()
+        || incoming
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .is_some()
+        || incoming
+            .pointer("/input_tokens_details/cached_tokens")
+            .is_some();
+    if names_cache {
+        previous
+            .as_object_mut()
+            .map(|fields| fields.remove("magpie_cache_unknown"));
+    }
+    for (key, value) in incoming.as_object().into_iter().flatten() {
+        if value.is_object() {
+            if !previous[key].is_object() {
+                previous[key] = json!({});
+            }
+            for (field, value) in value.as_object().into_iter().flatten() {
+                previous[key][field] = value.clone();
+            }
+        } else {
+            previous[key] = value.clone();
+        }
+    }
+    if let Some((prompt, completion)) = previous["prompt_tokens"]
+        .as_i64()
+        .zip(previous["completion_tokens"].as_i64())
+    {
+        previous["total_tokens"] = json!(previous["total_tokens"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(prompt.saturating_add(completion)));
+    }
+    // 末帧明确上报的零覆盖旧读数；没有上报的项仍保留，不能估算成零。
+    previous
+}
+
+fn complete_arguments(value: &str) -> bool {
+    // 上游 290f5d9（#52，v0.1.6 起）已把「必须是 JSON 对象」收紧到位；
+    // `starts_with('{')` 是上游加的快路径，保留上游写法，本补丁不再重复收紧。
+    value.trim_start().starts_with('{')
+        && serde_json::from_str::<Value>(value).is_ok_and(|parsed| parsed.is_object())
+}
+fn first_argument_key(value: &str) -> Option<&str> {
+    let value = value
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        match byte {
+            b'"' if !escaped => {
+                return value[index + 1..]
+                    .trim_start()
+                    .starts_with(':')
+                    .then_some(&value[..index]);
+            }
+            b'\\' if !escaped => escaped = true,
+            _ => escaped = false,
+        }
+    }
+    None
+}
+
+fn resent_arguments(current: &str, incoming: &str) -> bool {
+    let Some(key) = first_argument_key(current) else {
+        return false;
+    };
+    // 新增片段本身也可能是合法 JSON；整包重发必须是同一首字段的完整对象。
+    first_argument_key(incoming) == Some(key)
+        && complete_arguments(incoming)
+        && !complete_arguments(&(current.to_owned() + incoming))
+}
+
+impl Output {
+    pub fn new(model: &str) -> Result<Self> {
+        Ok(Self {
+            id: format!("chatcmpl-{}", util::random_hex(16)?),
+            model: model.into(),
+            created: util::now()? / 1000,
+            started: false,
+            terminal: false,
+            failure: None,
+            usage: None,
+            settlement: None,
+            reasoning: String::new(),
+            reasoning_chars: 0,
+            last_reasoning: String::new(),
+            last_keepalive: None,
+            tools_seen: false,
+            tool_calls: Vec::new(),
+            ended: false,
+            tool_argument_chunks: 0, tool_id_seen: false, tool_index_seen: false,
+            diagnostic: None,
+        })
+    }
+
+    fn head(&mut self) -> Result<()> {
+        if !self.started {
+            sdk::stream_head(200)?;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    pub fn settle_usage(&mut self, turn_id: &str, secret: &Value) {
+        let Some(usage) = self.usage.take() else {
+            return;
+        };
+        self.usage = Some(super::settlement::recover(secret, turn_id, &usage));
+    }
+
+    fn frame(&mut self, delta: Value, finish: Option<&str>, only_usage: bool) -> Result<()> {
+        let choices = if only_usage {
+            json!([])
+        } else {
+            json!([{ "index": 0, "delta": delta, "finish_reason": finish }])
+        };
+        let mut frame = json!({ "id": self.id, "object": "chat.completion.chunk", "created": self.created,
+            "model": self.model, "choices": choices });
+        // 工具帧不携带 usage：带走了会让 Done 里的结算回查没有对象可补。
+        let carries_usage = frame_carries_usage(finish.is_some(), only_usage);
+        if carries_usage {
+            if let Some(usage) = self.usage.take() {
+                frame["usage"] = usage;
+            }
+        }
+        self.head()?;
+        self.last_keepalive = None;
+        sdk::stream_event(&frame)
+    }
+
+    fn keepalive_for_tools(&mut self) -> Result<()> {
+        if !self.started {
+            self.head()?;
+            sdk::stream_bytes(b": keepalive\n\n")?;
+            self.last_keepalive = Some(util::now()?);
+            return Ok(());
+        }
+        let now = util::now()?;
+        match self.last_keepalive {
+            None => self.last_keepalive = Some(now),
+            Some(last) if now.saturating_sub(last) >= TOOL_KEEPALIVE_INTERVAL_MS => {
+                sdk::stream_bytes(b": keepalive\n\n")?;
+                self.last_keepalive = Some(now);
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    fn reasoning(&mut self, incoming: String) -> Result<String> {
+        if incoming.is_empty() {
+            self.last_reasoning.clear();
+            return Ok(String::new());
+        }
+        if incoming.len() > MAX_REASONING_BUFFER {
+            return Err(Error::http(502, "Trae 思考流超过受控缓冲大小"));
+        }
+        let duplicate = (incoming == self.last_reasoning && has_at_least_chars(&incoming, 8))
+            || (self.reasoning_chars >= 16
+                && has_at_least_chars(&incoming, 16)
+                && self.reasoning.ends_with(&incoming));
+        self.last_reasoning.clone_from(&incoming);
+        if duplicate {
+            return Ok(String::new());
+        }
+        let delta = if self.reasoning_chars >= 16 {
+            match incoming.strip_prefix(&self.reasoning) {
+                Some(rest) => rest.to_string(),
+                None => incoming,
+            }
+        } else {
+            incoming
+        };
+        if self.reasoning.len().saturating_add(delta.len()) > MAX_REASONING_BUFFER {
+            return Err(Error::http(502, "Trae 思考流超过受控缓冲大小"));
+        }
+        if self.reasoning_chars < 16 {
+            self.reasoning_chars += delta.chars().take(16 - self.reasoning_chars).count();
+        }
+        self.reasoning.push_str(&delta);
+        Ok(delta)
+    }
+
+    pub fn fail(&mut self, error: Error) -> Result<()> {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+            let mut diagnostic = self.tool_diagnostic();
+            diagnostic["terminalSeen"] = self.terminal.into();
+            diagnostic["diagnostic"] = "trae_tool_protocol".into();
+            let _ = sdk::host("log", json!({
+                "level": "info", "message": "Trae 工具流诊断", "context": diagnostic.clone(),
+            }));
+            self.diagnostic = Some(diagnostic);
+            if self.started {
+                sdk::stream_event(&errors::stream(self.failure.as_ref().unwrap()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_tools(&mut self, value: Value) -> Result<bool> {
+        let calls = match value {
+            Value::Array(calls) => calls,
+            Value::Object(_) => vec![value],
+            _ => return Err(Error::http(502, "Trae 工具调用片段格式无效")),
+        };
+        if calls.len() > 512 {
+            return Err(Error::http(502, "Trae 工具数量超过限制"));
+        }
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        for call in calls {
+            if !call.is_object() {
+                return Err(Error::http(502, "Trae 工具调用片段不是对象"));
+            }
+            let function = call
+                .get("function_call")
+                .or_else(|| call.get("function"))
+                .unwrap_or(&call);
+            if !function.is_object() {
+                return Err(Error::http(502, "Trae 工具参数格式无效"));
+            }
+            let id = util::text(&call, &["id", "tool_call_id"]);
+            let name = util::text(function, &["name"]);
+            if id.len() > 1024
+                || name.len() > 512
+                || id.chars().chain(name.chars()).any(char::is_control)
+            {
+                return Err(Error::http(502, "Trae 工具名称或标识无效"));
+            }
+            self.tool_argument_chunks = self.tool_argument_chunks.saturating_add(1);
+            self.tool_id_seen |= !id.is_empty();
+            let upstream_index = match call.get("index") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|index| *index <= 4096)
+                        .ok_or_else(|| Error::http(502, "Trae 工具索引无效"))?,
+                ),
+            };
+            self.tool_index_seen |= upstream_index.is_some();
+            let arguments = function
+                .get("arguments")
+                .or_else(|| function.get("args"))
+                .or_else(|| call.get("params"))
+                .or_else(|| call.get("input"))
+                .or_else(|| call.get("parameters"));
+            let arguments = match arguments {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.clone(),
+                Some(value) => value.to_string(),
+            };
+            if arguments.len() > MAX_TOOL_BUFFER {
+                return Err(Error::http(502, "Trae 工具参数过长"));
+            }
+            let by_id = (!id.is_empty())
+                .then(|| self.tool_calls.iter().position(|old| old.id == id))
+                .flatten();
+            let by_index = upstream_index.and_then(|index| {
+                self.tool_calls
+                    .iter()
+                    .position(|old| old.upstream_index == Some(index))
+            });
+            if by_id.zip(by_index).is_some_and(|(id, index)| id != index) {
+                return Err(Error::http(502, "Trae 工具片段标识冲突"));
+            }
+            let index = by_id.or(by_index).or_else(|| {
+                if !id.is_empty() || upstream_index.is_some() {
+                    return None;
+                }
+                self.tool_calls
+                    .iter_mut()
+                    .rposition(|old| (name.is_empty() || old.name == name) && !old.is_complete())
+            });
+            let index = match index {
+                Some(index) => index,
+                None => {
+                    if name.is_empty() && id.is_empty() && upstream_index.is_none() {
+                        return Err(Error::http(502, "Trae 工具片段没有可确定的归属"));
+                    }
+                    if self.tool_calls.len() >= 512 {
+                        return Err(Error::http(502, "Trae 工具数量超过限制"));
+                    }
+                    self.tool_calls.push(ToolCall::default());
+                    self.tool_calls.len() - 1
+                }
+            };
+            let target = &mut self.tool_calls[index];
+            if !id.is_empty() {
+                if !target.id.is_empty() && target.id != id {
+                    return Err(Error::http(502, "Trae 工具ID已变化"));
+                }
+                target.id = id;
+            }
+            if let Some(index) = upstream_index {
+                if target.upstream_index.is_some_and(|old| old != index) {
+                    return Err(Error::http(502, "Trae 工具索引已变化"));
+                }
+                target.upstream_index = Some(index);
+            }
+            if !name.is_empty() {
+                if target.name.is_empty() || name.starts_with(target.name.as_str()) {
+                    target.name = name;
+                } else if !target.name.starts_with(&name) {
+                    target.name.push_str(&name);
+                }
+            }
+            target.merge_arguments(&arguments)?;
+            if self
+                .tool_calls
+                .iter()
+                .map(|call| call.arguments.len() + call.name.len() + call.id.len())
+                .sum::<usize>()
+                > MAX_TOOL_BUFFER
+            {
+                return Err(Error::http(502, "Trae 全部工具参数超过受控缓冲大小"));
+            }
+        }
+        Ok(true)
+    }
+
+    fn flush_tools(&mut self) -> Result<()> {
+        let mut calls = Vec::new();
+        for (index, call) in self.tool_calls.iter_mut().enumerate() {
+            if call.name.is_empty() {
+                return Err(Error::http(502, "Trae 工具调用缺少名称"));
+            }
+            if call.arguments.is_empty() {
+                call.arguments = "{}".into();
+            }
+            if !complete_arguments(&call.arguments) {
+                return Err(Error::http(
+                    502,
+                    "Trae 工具参数在完成前被截断，未提交不完整调用",
+                ));
+            }
+            if call.id.is_empty() {
+                call.id = format!("call_{}", util::random_hex(12)?);
+            }
+            calls.push(json!({ "index": index, "id": call.id, "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments } }));
+        }
+        if !calls.is_empty() {
+            self.tools_seen = true;
+            self.frame(json!({ "tool_calls": calls }), None, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn apply(&mut self, event: Event) -> Result<()> {
+        if self.terminal {
+            return Ok(());
+        }
+        match event {
+            Event::Error(error) => self.fail(error)?,
+            Event::Other => {}
+            Event::Usage(value) => {
+                if let Some(value) = usage(&value) {
+                    self.usage = Some(merge_usage(self.usage.take(), value));
+                }
+            }
+            Event::Output {
+                text,
+                reasoning,
+                tools,
+            } if self.failure.is_none() => {
+                let mut delta = json!({});
+                if !text.is_empty() {
+                    delta["content"] = json!(text);
+                }
+                let reasoning = self.reasoning(reasoning)?;
+                if !reasoning.is_empty() {
+                    delta["reasoning_content"] = json!(reasoning);
+                }
+                let saw_tools = if let Some(tools) = tools {
+                    self.observe_tools(tools)?
+                } else {
+                    false
+                };
+                if delta.as_object().is_some_and(|v| !v.is_empty()) {
+                    self.frame(delta, None, false)?;
+                } else if saw_tools {
+                    self.keepalive_for_tools()?;
+                }
+            }
+            Event::Output { .. } => {}
+            Event::Done {
+                reason,
+                usage: final_usage,
+            } => {
+                if let Some(value) = final_usage.as_ref().and_then(usage) {
+                    self.usage = Some(merge_usage(self.usage.take(), value));
+                }
+                self.terminal = true;
+                if matches!(reason.as_str(), "content_filter" | "safety") {
+                    self.fail(errors::upstream(
+                        403,
+                        &json!({ "providerCode": "trae_content_blocked" }),
+                    ))?;
+                } else if !matches!(
+                    reason.as_str(),
+                    "stop" | "tool_calls" | "function_call" | "length"
+                ) {
+                    self.fail(Error::http(502, "Trae 未给出可识别的结束原因"))?;
+                }
+                if self.failure.is_none() && !self.started {
+                    self.fail(Error::http(502, "Trae 结束前没有返回有效回答"))?;
+                }
+                if self.failure.is_none() {
+                    // 先结算再发工具帧：工具帧不带 usage，但必须排在结算之后，
+                    // 否则客户端看到的工具调用与最终 usage 不是同一轮账单。
+                    if let Some(context) = self.settlement.take() {
+                        self.settle_usage(
+                            context["turn_id"].as_str().unwrap_or(""),
+                            &context["secret"],
+                        );
+                    }
+                    if let Err(error) = self.flush_tools() {
+                        self.diagnostic = Some(json!({
+                            "toolCalls": self.tool_calls.len(), "toolChunks": self.tool_argument_chunks,
+                            "toolIdSeen": self.tool_id_seen, "toolIndexSeen": self.tool_index_seen,
+                            "terminalSeen": true,
+                        }));
+                        self.fail(error)?;
+                    }
+                }
+                if self.failure.is_none() {
+                    let reason = if reason == "stop" && self.tools_seen {
+                        "tool_calls"
+                    } else {
+                        &reason
+                    };
+                    self.frame(json!({}), Some(reason), false)?;
+                } else if self.started && self.usage.is_some() {
+                    self.frame(json!({}), None, true)?;
+                }
+                if self.started {
+                    sdk::stream_bytes(b"data: [DONE]\n\n")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn observed_tools(&self) -> bool {
+        !self.tool_calls.is_empty()
+    }
+
+    pub fn tool_diagnostic(&self) -> Value {
+        json!({
+            "toolCalls": self.tool_calls.len(),
+            "toolChunks": self.tool_argument_chunks,
+            "toolIdSeen": self.tool_id_seen,
+            "toolIndexSeen": self.tool_index_seen,
+            "argumentBytes": self.tool_calls.iter().map(|call| call.arguments.len()).sum::<usize>(),
+            "incompleteTools": self.tool_calls.iter().filter(|call| !complete_arguments(&call.arguments)).count(),
+        })
+    }
+
+    pub fn end(&mut self) -> Result<()> {
+        if self.ended {
+            return self.failure.clone().map_or(Ok(()), Err);
+        }
+        self.ended = true;
+        if self.failure.is_some() && !self.tool_calls.is_empty() && self.diagnostic.is_none() {
+            self.diagnostic = Some(self.tool_diagnostic());
+        }
+        if !self.terminal {
+            self.diagnostic = Some(self.tool_diagnostic());
+            self.fail(
+                Error::http(502, "Trae 上游未给出完成事件即中断，回答可能不完整")
+                    .with_code("trae_missing_terminal"),
+            )?;
+            if self.started {
+                if self.usage.is_some() {
+                    self.frame(json!({}), None, true)?;
+                }
+                sdk::stream_bytes(b"data: [DONE]\n\n")?;
+            }
+        }
+        match self.failure.clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod upstream_regression_tests {
+    use super::*;
+
+    fn merge(pieces: &[&str]) -> ToolCall {
+        let mut call = ToolCall::default();
+        for piece in pieces {
+            call.merge_arguments(piece).expect("merge should succeed");
+        }
+        call
+    }
+
+    #[test]
+    fn merges_pure_deltas_and_preserves_nested_and_snapshot_cases() {
+        for (pieces, expected) in [
+            (
+                &[
+                    r#"{"command":"gh repo list | head -5", "description": "#,
+                    r#""核实三个仓库的归属与默认分支""#,
+                    "}",
+                ][..],
+                r#"{"command":"gh repo list | head -5", "description": "核实三个仓库的归属与默认分支"}"#,
+            ),
+            (&[r#"{"questions":["#, "{", r#""q":"hi"}]}"#][..], r#"{"questions":[{"q":"hi"}]}"#),
+            (&[r#"{"command":"awk '"#, "{", r#"print $1}'"}"#][..], r#"{"command":"awk '{print $1}'"}"#),
+            (&[r#"{"data": "#, r#"{"data": 1}"#, "}"][..], r#"{"data": {"data": 1}}"#),
+            (&[r#"{"data":"#, r#"{"data":1}"#, "}"][..], r#"{"data":{"data":1}}"#),
+            (&[r#"{"data":"#, r#"{"data":1,"#, r#""b":2}}"#][..], r#"{"data":{"data":1,"b":2}}"#),
+            (&[r#"{"items":["#, r#"{"items":1}"#, "]}"][..], r#"{"items":[{"items":1}]}"#),
+            (&[r#"{"a":1}"#, r#"{"a":1}"#][..], r#"{"a":1}"#),
+            (&[r#"{"cmd":"ls"#, r#"{"cmd":"ls -la"}"#][..], r#"{"cmd":"ls -la"}"#),
+            (&[r#"{"a": 1}"#, r#"{"a":1,"b":2}"#][..], r#"{"a":1,"b":2}"#),
+        ] {
+            let call = merge(pieces);
+            assert_eq!(call.arguments, expected);
+            assert!(complete_arguments(&call.arguments));
+        }
+        assert_eq!(merge(&["{", "{"]).arguments, "{{");
+        assert_eq!(merge(&["{\"", "{\""]).arguments, "{\"{\"");
+    }
+
+    #[test]
+    fn rejects_non_object_arguments_in_complete_check_and_flush() {
+        for scalar in [r#""str""#, "123", "true", "null", "[1,2]"] {
+            assert!(!complete_arguments(scalar));
+            assert!(!merge(&[scalar]).is_complete());
+            let mut out = Output {
+                id: "t".into(), model: "m".into(), created: 0, started: false, terminal: false,
+                failure: None, usage: None, reasoning: String::new(), reasoning_chars: 0,
+                last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
+                tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
+                // 本分支给 Output 加的结算与诊断字段：上游这两个回归用例只验证
+                // 「非对象参数必须被拒」，这些字段留空即可。
+                settlement: None,
+                tool_argument_chunks: 0,
+                tool_id_seen: false,
+                tool_index_seen: false,
+                diagnostic: None,
+            };
+            assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
+        }
+    }
+}

@@ -1,0 +1,281 @@
+//! Qoder 每日签到（campaign 领取链路；中国版 / 国际版两条分支）。
+//!
+//! 千问办公**没有**这一套（[`Site::supports_checkin`] 为假），入口在这里挡住。
+//!
+//! ── 上游长什么样（2026-09-27 在真实账号上实测）────────────────
+//! 每日权益以**活动（campaign）**形式下发，走 `sash` 一族接口：
+//!
+//! ```text
+//! GET  {openapi}/sash/api/v1/me/campaigns?forceRefresh=true
+//!   → {uid, showCampaign, claimable, campaigns:[{campaignId, campaignKey,
+//!        actionType, claimStatus, startAt, endAt,
+//!        benefit:{kind:"CREDITS", amount:100,
+//!                 validity:{mode:"RELATIVE_DAYS", days:30}}}]}
+//! POST {openapi}/sash/api/v1/me/campaigns/{campaignId}/claim   body {}
+//!   → {status:"CLAIMED", replayed, benefit:{...},
+//!      claimedAt, grantedAt, expiresAt}      // 三个时间都是 ISO 字符串
+//! ```
+//!
+//! 实测（中国版 Pro Trial 账号 `act-20260923-339`）：
+//!   - 活动窗口 `startAt=1790474400 → endAt=1790560740`，即**当天 10:00 → 次日 09:59**
+//!     （UTC+8），与官方客户端「每天 10:00 刷新」一致；
+//!   - 领取返回 `{"status":"CLAIMED","replayed":false,"benefit":{...,"amount":100}}`，
+//!     紧接着查 `/api/v2/quota/usage`，`addOnQuota` 从「上游不返回该键」变成
+//!     `{total:100, remaining:100, unit:"credits"}` —— **签到额度落在 `addOnQuota`
+//!     这个桶里**（余额面板「资源包」那一行，见 `balance.rs`）；
+//!   - **领取后活动行不消失**，`claimStatus` 由 `CLAIMABLE` 变 `CLAIMED`。
+//!     所以「今天已领取」直接从活动列表读，不需要本地记账；
+//!   - 顶层的 `claimable` 标志**不能当判据**：领完之后它仍是 `true`（同账号还有一条
+//!     可领的促销活动），必须逐行确认每日权益；Sonus 等限时活动单独手动领取。
+//!
+//! ── 国际版为什么要两段拉取（issue #140，CreditDaddy 实测结论）──
+//! 国际版服务端**只对带设备风控头**（`Cosy-MachineToken` / `Cosy-MachineCode` /
+//! `Cosy-MachineType`，由本机 Qoder 客户端 / qodercli 的 UMID 组件生成，见
+//! `risk.rs`）的请求下发「每天领 100 Credits」活动：不带风控头时活动列表里
+//! 永远只有 `VIEW_DETAILS` 促销 —— 本家旧注释「国际版没有签到计划」的真正
+//! 原因就是缺头，不是没活动。风控身份按 **uid** 生成，而 uid 在活动列表的
+//! **顶层字段**里，所以顺序必须是：先拉一次拿 uid → 叠风控头重拉 → 再领。
+//! legacy 的 `daily-check-in` 路径两个地区都已停用（国际版 404、中国版恒
+//! `DISABLED`），一次都不碰。
+//!
+//! ── 为什么不走 legacy 的 daily-check-in ─────────────────────
+//! `GET /sash/api/v1/me/daily-check-in/status` 的 `status` 恒为 `DISABLED`
+//! （国际版该路径直接 404），streak 与累计全 0；它的 claim 兄弟端点已被上游
+//! 全局停用（对未领取的日子也回 409 且不发积分）。因此这里**只读活动列表**，
+//! 一次都不碰 legacy。
+//!
+//! ── 没有签到活动的账号 ─────────────────────────────────────
+//! 中国版 Free 套餐实测没有活动下发（Pro/试用才有）：返回一条中性结果
+//! （`success:false` + 说明），不是错误 —— 上游给不给活动是账号侧的状态。
+//! 国际版缺 UMID 组件时同样给中性说明（缺什么、怎么补），把「没得领」报成
+//! 失败会让用户以为接口坏了。
+//!
+//! ── panic=abort ────────────────────────────────────────────
+//! 本文件零 unwrap/expect/panic，取值全走 Option 链。
+
+use serde_json::{json, Value};
+
+use agent2api_provider_sdk::PluginCtx;
+use crate::http::ApiResponse;
+use crate::errors::GatewayError;
+
+use super::auth;
+use super::campaigns::{self, campaign_time, CampaignSession};
+use super::endpoints::Site;
+
+/// 活动状态：可领取
+const STATUS_CLAIMABLE: &str = "CLAIMABLE";
+/// 活动状态：已领取
+const STATUS_CLAIMED: &str = "CLAIMED";
+/// 领取响应的 `result` 字段（上游在并发/重放时会给这个值）
+const RESULT_ALREADY_CLAIMED: &str = "ALREADY_CLAIMED";
+/// 上游没给 `benefit.amount` 时的缺省奖励额（实测就是 100）
+const DEFAULT_REWARD: f64 = 100.0;
+
+/// Qoder 的每日签到（中国版直领；国际版带设备风控身份两段拉取）。
+///
+/// 返回 `{success, msg, ...}` —— 与 WorkBuddy / 小浣熊 / AutoClaw 三家同形状
+/// （见 `billing::checkin::claim_result`），于是汇总、日志与界面三处不需要
+/// 为第四家再加分支。
+///
+/// `success` 的口径是「**本次真的领到了**」：
+///   - 领到 → `true`，`msg` 带金额与有效期，另给 `rewardPoints`（界面显示「本次 +N」）
+///     与 `unit`（单位是 credits，不是积分）；
+///   - 今天已领 / 没有活动 → `false` + `msg`，其中「已领取」另带
+///     `alreadyCompleted: true`，`billing::checkin` 据此落 `checkinAt`（行上的按钮
+///     变成「已签到」）；「没有活动」不带它 —— 不能把「今天没得领」记成已签到。
+pub async fn claim_daily_checkin(
+    ctx: &PluginCtx,
+    site: Site,
+    account_id: &str,
+) -> Result<Value, GatewayError> {
+    // 千问办公没有 campaign 接口（`endpoints::Site::supports_checkin` 为假）。
+    // 正常路径下界面不会挂出这一家的签到入口（能力位已申报 false），这里再
+    // 兜一道：真被调到就回一条中性的「没有这个活动」，而不是去打一个 404。
+    if !site.supports_checkin() {
+        return Ok(json!({
+            "success": false,
+            "outcome": "inactive",
+            "msg": format!("{} 没有每日签到活动", site.display_name()),
+        }));
+    }
+    if site == Site::QoderIntl && crate::http::now_ms() < daily_window_start() {
+        return Ok(no_claim(site, false, None));
+    }
+    let session = campaigns::load(ctx, site, account_id).await?;
+    claim_from(site, session).await
+}
+
+/// 活动列表解析 + 领取（两个地区共用的收尾）。
+async fn claim_from(site: Site, session: CampaignSession) -> Result<Value, GatewayError> {
+    let rows = session.list.get("campaigns").and_then(Value::as_array)
+        .ok_or_else(|| GatewayError::with_status(502, format!("{} 签到活动响应缺少 campaigns，未确认领取状态", site.display_name())))?;
+
+    let mut claimable: Option<&Value> = None;
+    let mut claimed = false;
+    for row in rows {
+        if !campaigns::is_daily(row) {
+            continue;
+        }
+        let now = crate::http::now_ms();
+        if campaign_time(row.get("startAt")).is_some_and(|start| start > now)
+            || campaign_time(row.get("endAt")).is_some_and(|end| end <= now) {
+            continue;
+        }
+        if site == Site::QoderIntl
+            && campaign_time(row.get("startAt")).is_some_and(|start| start < daily_window_start()) {
+            continue;
+        }
+        match row.get("claimStatus").and_then(Value::as_str) {
+            Some(STATUS_CLAIMABLE) if claimable.is_none() => claimable = Some(row),
+            Some(STATUS_CLAIMED) => claimed = true,
+            _ => {}
+        }
+    }
+
+    let Some(target) = claimable else {
+        return Ok(no_claim(site, claimed, session.risk_note));
+    };
+    let campaign_id = target.get("campaignId").and_then(Value::as_str).unwrap_or("");
+    if campaign_id.is_empty() {
+        return Err(GatewayError::with_status(502, format!("{} 签到活动缺少活动标识，无法领取", site.display_name())));
+    }
+
+    let claim = campaigns::submit(&session, campaign_id).await?;
+    // 409 只有带 ALREADY_CLAIMED 才能证明已领；401 交给 SDK 统一刷新重试一次。
+    if matches!(claim.status, 200..=299 | 409)
+        && result_of(&claim).as_deref() == Some(RESULT_ALREADY_CLAIMED) {
+        return Ok(json!({ "success": false, "alreadyCompleted": true, "msg": "今日已领取" }));
+    }
+    let body = campaigns::unwrap_data(auth::payload(claim, "签到领取")?);
+
+    if body.get("status").and_then(Value::as_str) != Some(STATUS_CLAIMED) {
+        let status = body.get("status").and_then(Value::as_str).unwrap_or("未知");
+        return Ok(json!({ "success": false, "msg": format!("签到未完成（上游状态 {status}）") }));
+    }
+    if body.get("replayed").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(json!({
+            "success": false,
+            "alreadyCompleted": true,
+            "msg": "今日已领取",
+        }));
+    }
+
+    let reward = body
+        .get("benefit")
+        .and_then(|benefit| benefit.get("amount"))
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_REWARD);
+    let valid_days = body
+        .get("benefit")
+        .and_then(|benefit| benefit.get("validity"))
+        .and_then(|validity| validity.get("days"))
+        .and_then(Value::as_f64);
+    // 文案不重复「签到成功」：调用方 `claim_result` 已经用它作日志前缀
+    // （「账号 X: 签到成功（…）」），这里只说领到了什么。
+    let msg = match valid_days {
+        Some(days) if days > 0.0 => format!("获得 {reward} credits，{days} 天有效"),
+        _ => format!("获得 {reward} credits"),
+    };
+    Ok(json!({
+        "success": true,
+        "msg": msg,
+        "rewardPoints": reward,
+        "unit": "credits",
+    }))
+}
+
+/// 领取响应的 `result` 字段（并发/重放标记），拿不到给 None。
+fn result_of(response: &ApiResponse) -> Option<String> {
+    let payload = response.payload.as_ref()?;
+    let body = payload.get("data").filter(|value| value.is_object()).unwrap_or(payload);
+    let value = body.get("result")?.as_str()?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+fn daily_window_start() -> i64 {
+    (crate::http::now_ms() + 8 * 3_600_000).div_euclid(86_400_000) * 86_400_000 + 2 * 3_600_000
+}
+
+/// 「窗口已开、上游还没给这个账号下发活动」时的自动重试间隔。
+///
+/// 不必太短：这个状态要么很快就好，要么永远不会好（见 [`RETRY_GRACE_MS`]），
+/// 密集重试只是在刷签到记录。
+const RETRY_GAP_MS: i64 = 10 * 60_000;
+
+/// 「窗口已开但上游没下发」的自动重试**截止点**：窗口开启后 1 小时。
+///
+/// ── 为什么必须有个头（2026-10 修复）──────────────────────────
+/// 改造前这里无条件返回 `retryAt = max(窗口, now + 10min)`，于是网关会**整天**
+/// 每 10 分钟拿这个账号问一次上游：实测 Qoder 国际版从 10:01 一路试到晚上，
+/// 签到记录里堆了几十条「未领取」，而网关界面写的是「每账号每天最多重试 N 次」。
+///
+/// 实情是「上游当天就是没给这个账号派活动」—— 再问一百次也不会变。所以窗口后
+/// 留 1 小时（足够覆盖上游延迟下发）就给出终态：如实说「今天没有可领的」，
+/// **不再带 `retryAt`**，网关据此把它移出重试名单。
+const RETRY_GRACE_MS: i64 = 60 * 60_000;
+
+/// 「这次没领到」的结果：区分「今天已领」「没有可领的活动」与「缺风控身份」。
+fn no_claim(site: Site, claimed: bool, risk_note: Option<String>) -> Value {
+    if claimed {
+        return json!({
+            "success": false,
+            "alreadyCompleted": true,
+            "msg": "今日已领取",
+        });
+    }
+    if site == Site::QoderIntl {
+        // 国际版：要么缺 UMID 组件（风控头没带上，上游不下发积分活动），
+        // 要么组件在但活动列表里此刻没有积分活动。10router 作者也在国际版
+        // 上观察到「长期只回 VIEW_DETAILS 促销」（见它的 qoderCheckin.js），
+        // 官方文档确认每日 100 Credits 的窗口每天 10:00（UTC+8）开启 ——
+        // 文案如实说明现状与时机，不要暗示「已经领过」。
+        if let Some(note) = risk_note {
+            return json!({
+                "success": false,
+                "outcome": "inactive",
+                "msg": format!("未领取：{note}。国际版签到需要本机安装 Qoder 客户端或 qodercli（Linux 可在签到中心一键安装组件）"),
+            });
+        }
+        let now = crate::http::now_ms();
+        let window = daily_window_start();
+        // ① 窗口还没开（调用点 `claim_daily_checkin` 已挡了一道，这里兜底）：
+        //    等到窗口开启的那一刻，不是「上游没下发」——这会儿上游还没开活动。
+        if now < window {
+            return json!({
+                "success": false,
+                "outcome": "inactive",
+                "retryAt": window,
+                "msg": "每日积分活动窗口还没开启（每天 10:00 开启），到点自动重试",
+            });
+        }
+        // ② 窗口已开、上游还没给这个账号下发：宽限期内按间隔再问几次。
+        if now < window + RETRY_GRACE_MS {
+            return json!({
+                "success": false,
+                "outcome": "inactive",
+                "retryAt": now + RETRY_GAP_MS,
+                "msg": "上游暂未给该账号下发每日积分活动，稍后自动重试",
+            });
+        }
+        // ③ 宽限期也过了 —— 这就是「**今天**没有可领的」，给出终态：
+        //    有意**不带 `retryAt`**。带了网关就会继续排下一轮，把一整天耗在
+        //    同一个不会变的状态上（2026-10 那批「未领取」刷屏的来源）。
+        return json!({
+            "success": false,
+            "outcome": "inactive",
+            "msg": "该账号今天没有可领取的每日积分活动（上游未下发，与本机环境无关），今天不再重试",
+        });
+    }
+    // 中国版没有活动是账号侧状态（实测 Free 套餐账号如此，Pro/试用账号才有），
+    // 明确说「没有可领的」而不是报错。
+    json!({
+        "success": false,
+        "outcome": "inactive",
+        "msg": "当前没有可领取的签到活动",
+    })
+}
